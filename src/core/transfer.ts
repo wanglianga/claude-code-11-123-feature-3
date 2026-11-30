@@ -3,7 +3,7 @@
 
 import { validateProject, validateProjectShape } from './validation';
 import { uid } from './hash';
-import type { SaveSlot, StoryProject, StorySnapshot, StoryState } from './types';
+import type { SaveSlot, StoryProject, StorySnapshot, StoryState, TimedSaveData } from './types';
 
 export interface ImportOutcome {
   ok: boolean;
@@ -55,6 +55,7 @@ export function createSave(
   history: SaveSlot['history'],
   label: string,
   nowIso: string,
+  timed: TimedSaveData | null = null,
 ): SaveSlot {
   return {
     format: 'branchwork-save/v1',
@@ -67,6 +68,9 @@ export function createSave(
     savedAt: nowIso,
     state: structuredClone(state),
     history: structuredClone(history),
+    // 限时场景的时钟随存档一起保存：保留剩余时间、代次与已执行集合，
+    // 读档后绝不重新赠送完整倒计时。
+    timed: timed ? structuredClone(timed) : null,
   };
 }
 

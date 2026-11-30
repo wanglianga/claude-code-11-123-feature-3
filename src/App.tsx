@@ -16,9 +16,10 @@ import StartScreen from './components/StartScreen';
 import EditorView from './components/EditorView';
 import VerifyView from './components/VerifyView';
 import PublishView from './components/PublishView';
-import PlayerView from './components/PlayerView';
+import PlayerView, { type StartTimedPayload } from './components/PlayerView';
+import RehearsalView from './components/RehearsalView';
 
-type Tab = 'edit' | 'verify' | 'publish' | 'play';
+type Tab = 'edit' | 'verify' | 'rehearse' | 'publish' | 'play';
 
 interface ReplayPayload {
   snapshotId: string;
@@ -33,6 +34,8 @@ function Workspace() {
   const [tab, setTab] = useState<Tab>('edit');
   const [activeSnapshotId, setActiveSnapshotId] = useState<string | null>(null);
   const [replay, setReplay] = useState<ReplayPayload | null>(null);
+  const [startTimed, setStartTimed] = useState<StartTimedPayload | null>(null);
+  const startNonce = useRef(0);
   const saveTimer = useRef<number | null>(null);
 
   const refreshDrafts = () => listDrafts().then(setDrafts).catch(() => undefined);
@@ -119,6 +122,22 @@ function Workspace() {
     setTab('play');
   };
 
+  // 预演窗口点击启动：复用“与当前草稿同内容”的已发布快照，进入限时场景并停在指定毫秒
+  const startTimedPlay = (sceneId: string, atMs: number) => {
+    if (!project) return;
+    const match = snapshots.find((s) => s.projectId === project.id && draftMatchesSnapshot(project, s));
+    if (!match) {
+      toast('当前草稿还没有内容一致的已发布快照，请先发布再按窗口启动试玩', 'err');
+      setTab('publish');
+      return;
+    }
+    startNonce.current += 1;
+    setActiveSnapshotId(match.snapshotId);
+    setReplay(null);
+    setStartTimed({ snapshotId: match.snapshotId, sceneId, atMs, nonce: startNonce.current });
+    setTab('play');
+  };
+
   const activeSnapshot = useMemo(
     () => snapshots.find((s) => s.snapshotId === activeSnapshotId) ?? null,
     [snapshots, activeSnapshotId],
@@ -165,6 +184,9 @@ function Workspace() {
         <button className={tab === 'verify' ? 'active' : ''} onClick={() => setTab('verify')}>
           可达性验证
         </button>
+        <button className={tab === 'rehearse' ? 'active' : ''} onClick={() => setTab('rehearse')}>
+          限时预演
+        </button>
         <button className={tab === 'publish' ? 'active' : ''} onClick={() => setTab('publish')}>
           发布与作品（{snapshots.filter((s) => s.projectId === project.id).length}）
         </button>
@@ -178,6 +200,9 @@ function Workspace() {
       </div>
       <div style={{ flex: 1, minHeight: 0, display: tab === 'verify' ? 'block' : 'none' }}>
         <VerifyView project={project} onReplay={startReplay} />
+      </div>
+      <div style={{ flex: 1, minHeight: 0, display: tab === 'rehearse' ? 'block' : 'none' }}>
+        <RehearsalView project={project} onChange={updateProject} onPlayAt={startTimedPlay} />
       </div>
       <div style={{ flex: 1, minHeight: 0, display: tab === 'publish' ? 'block' : 'none' }}>
         <PublishView
@@ -193,6 +218,7 @@ function Workspace() {
           projectId={project.id}
           activeSnapshot={activeSnapshot}
           replay={replay}
+          startTimed={startTimed}
           onSelectSnapshot={playSnapshot}
           onClearReplay={() => setReplay(null)}
         />

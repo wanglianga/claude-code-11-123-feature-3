@@ -7,6 +7,7 @@ import type {
   Effect,
   Scene,
   StoryProject,
+  TimedEvent,
 } from '../core/types';
 
 export function emptyEffect(): Effect {
@@ -20,6 +21,19 @@ export function emptyChoice(target = ''): Choice {
     condition: null,
     effects: emptyEffect(),
     target,
+  };
+}
+
+/** 限时场景中的新定时事件：默认 1 秒后触发、无优先级、无条件、无效果 */
+export function emptyTimedEvent(seq: number): TimedEvent {
+  return {
+    id: uid('ev'),
+    seq,
+    at: 1000,
+    priority: 0,
+    text: '新的定时事件',
+    condition: null,
+    effects: emptyEffect(),
   };
 }
 

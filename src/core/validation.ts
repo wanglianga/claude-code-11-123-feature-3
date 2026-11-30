@@ -1,8 +1,8 @@
-// 发布前静态校验：阻止悬空场景、未知引用与非法表达式。
+// 发布前静态校验：阻止悬空场景、未知引用、非法表达式与非法时间期限。
 // 未解决的 error 级问题会阻止发布；warning 只提示不拦截。
 
 import { collectRefs } from './condition';
-import type { Condition, StoryProject, ValidationIssue } from './types';
+import type { Condition, Effect, StoryProject, ValidationIssue } from './types';
 
 function push(
   issues: ValidationIssue[],
@@ -51,6 +51,80 @@ function validateCondition(
     case 'not':
       validateCondition(cond.child, knownItems, knownFlags, issues, sceneId, choiceId);
       return;
+  }
+}
+
+/** 校验效果引用、整数增减、上限与同次标记冲突；label 用于提示是选择还是事件 */
+function validateEffect(
+  effect: Effect,
+  project: StoryProject,
+  knownItems: Set<string>,
+  knownFlags: Set<string>,
+  issues: ValidationIssue[],
+  sceneId: string,
+  ownerId: string,
+  label: string,
+): void {
+  const set = new Set(effect.setFlags);
+  for (const f of effect.setFlags) {
+    if (!knownFlags.has(f)) {
+      push(issues, 'error', 'UNKNOWN_FLAG', `${label}的效果引用了未声明标记：${f}`, sceneId, ownerId);
+    }
+  }
+  for (const f of effect.clearFlags) {
+    if (!knownFlags.has(f)) {
+      push(issues, 'error', 'UNKNOWN_FLAG', `${label}的效果引用了未声明标记：${f}`, sceneId, ownerId);
+    }
+    if (set.has(f)) {
+      push(
+        issues,
+        'error',
+        'FLAG_CONFLICT',
+        `标记「${f}」被${label}同时置真与置假，必须二选一`,
+        sceneId,
+        ownerId,
+      );
+    }
+  }
+
+  const merged = new Map<string, number>();
+  const hasGain = new Set<string>();
+  const hasLoss = new Set<string>();
+  for (const op of effect.itemOps) {
+    if (!knownItems.has(op.item)) {
+      push(issues, 'error', 'UNKNOWN_ITEM', `${label}的效果引用了未声明物品：${op.item}`, sceneId, ownerId);
+      continue;
+    }
+    if (!Number.isInteger(op.delta)) {
+      push(issues, 'error', 'BAD_DELTA', `物品「${op.item}」变化量必须是整数`, sceneId, ownerId);
+    }
+    if (op.delta > 0) hasGain.add(op.item);
+    if (op.delta < 0) hasLoss.add(op.item);
+    merged.set(op.item, (merged.get(op.item) ?? 0) + op.delta);
+    const def = project.items.find((i) => i.id === op.item);
+    if (def && Number.isInteger(op.delta) && Math.abs(op.delta) > def.max) {
+      push(
+        issues,
+        'error',
+        'BAD_DELTA',
+        `单次变化 ${op.delta} 超过物品「${def.name}」上限 ${def.max}，该${label}永远无法执行`,
+        sceneId,
+        ownerId,
+      );
+    }
+  }
+  for (const itemId of merged.keys()) {
+    if (hasGain.has(itemId) && hasLoss.has(itemId)) {
+      const def = project.items.find((i) => i.id === itemId);
+      push(
+        issues,
+        'warning',
+        'MIXED_ITEM_OPS',
+        `${label}同时得失物品「${def?.name ?? itemId}」，运行时按净值 ${merged.get(itemId)} 合计`,
+        sceneId,
+        ownerId,
+      );
+    }
   }
 }
 
@@ -116,6 +190,66 @@ export function validateProject(project: StoryProject): ValidationIssue[] {
       push(issues, 'warning', 'DEAD_END', `非结局场景「${scene.title || scene.id}」没有任何选择，玩家会被困住`, scene.id);
     }
 
+    // ---- 限时场景的时间期限 ----
+    const timing = scene.timing ?? null;
+    if (timing) {
+      if (!Number.isInteger(timing.duration) || timing.duration < 0) {
+        push(
+          issues,
+          'error',
+          'BAD_DURATION',
+          `限时场景「${scene.title || scene.id}」的时限必须是非负整数毫秒（当前：${timing.duration}）`,
+          scene.id,
+        );
+      }
+      const seenSeq = new Set<number>();
+      (timing.events ?? []).forEach((event, idx) => {
+        const label = `事件 #${idx + 1}「${event.text || event.id}」`;
+        if (!Number.isInteger(event.at) || event.at <= 0) {
+          push(
+            issues,
+            'error',
+            'BAD_EVENT_TIME',
+            `${label}的期限必须是正整数毫秒（当前：${event.at}）`,
+            scene.id,
+          );
+        }
+        if (!Number.isInteger(event.seq) || event.seq < 0) {
+          push(issues, 'error', 'BAD_EVENT_SEQ', `${label}的稳定事件号必须是非负整数（当前：${event.seq}）`, scene.id);
+        } else if (seenSeq.has(event.seq)) {
+          push(issues, 'error', 'DUP_EVENT_SEQ', `${label}的稳定事件号 ${event.seq} 在本场景内重复`, scene.id);
+        } else {
+          seenSeq.add(event.seq);
+        }
+        if (!Number.isInteger(event.priority)) {
+          push(issues, 'error', 'BAD_EVENT_PRIORITY', `${label}的优先级必须是整数（当前：${event.priority}）`, scene.id);
+        }
+        if (Number.isInteger(event.at) && Number.isInteger(timing.duration) && event.at > timing.duration) {
+          push(
+            issues,
+            'warning',
+            'EVENT_AFTER_END',
+            `${label}的期限 ${event.at}ms 晚于场景时限 ${timing.duration}ms，永远不会触发`,
+            scene.id,
+          );
+        }
+        validateCondition(event.condition, knownItems, knownFlags, issues, scene.id, `event:${event.id}`);
+        validateEffect(event.effects, project, knownItems, knownFlags, issues, scene.id, `event:${event.id}`, label);
+
+        const refs = collectRefs(event.condition);
+        refs.items.forEach((id) => {
+          if (!knownItems.has(id)) {
+            push(issues, 'error', 'UNKNOWN_ITEM', `${label}的条件引用了未声明物品：${id}`, scene.id, `event:${event.id}`);
+          }
+        });
+        refs.flags.forEach((id) => {
+          if (!knownFlags.has(id)) {
+            push(issues, 'error', 'UNKNOWN_FLAG', `${label}的条件引用了未声明标记：${id}`, scene.id, `event:${event.id}`);
+          }
+        });
+      });
+    }
+
     for (const choice of scene.choices) {
       // 悬空连线：目标场景不存在
       if (!sceneIds.has(choice.target)) {
@@ -131,6 +265,26 @@ export function validateProject(project: StoryProject): ValidationIssue[] {
         incoming.add(choice.target);
       }
 
+      // 限时场景的时间窗口
+      if (timing) {
+        const openAt = choice.openAt ?? 0;
+        const closeAt = choice.closeAt ?? timing.duration;
+        if (!Number.isInteger(openAt) || openAt < 0) {
+          push(issues, 'error', 'BAD_WINDOW', `选择「${choice.text || choice.id}」的开始开放时刻必须是非负整数（当前：${openAt}）`, scene.id, choice.id);
+        }
+        if (!Number.isInteger(closeAt) || closeAt < 0) {
+          push(issues, 'error', 'BAD_WINDOW', `选择「${choice.text || choice.id}」的停止开放时刻必须是非负整数（当前：${closeAt}）`, scene.id, choice.id);
+        }
+        if (Number.isInteger(openAt) && Number.isInteger(closeAt) && closeAt <= openAt) {
+          push(issues, 'warning', 'EMPTY_WINDOW', `选择「${choice.text || choice.id}」开放区间 [${openAt}, ${closeAt}) 为空，永远不可执行`, scene.id, choice.id);
+        }
+        if (choice.target === scene.id) {
+          push(issues, 'error', 'TIMED_SELF_TARGET', `限时场景的选择「${choice.text || choice.id}」必须离开当前场景，不能指向自身`, scene.id, choice.id);
+        }
+      } else if (choice.openAt !== undefined || choice.closeAt !== undefined) {
+        push(issues, 'warning', 'WINDOW_IGNORED', `选择「${choice.text || choice.id}」声明了开放窗口，但所在场景不是限时场景，窗口会被忽略`, scene.id, choice.id);
+      }
+
       validateCondition(
         choice.condition,
         knownItems,
@@ -140,69 +294,7 @@ export function validateProject(project: StoryProject): ValidationIssue[] {
         choice.id,
       );
 
-      // 效果引用与冲突
-      const effect = choice.effects;
-      const set = new Set(effect.setFlags);
-      for (const f of effect.setFlags) {
-        if (!knownFlags.has(f)) {
-          push(issues, 'error', 'UNKNOWN_FLAG', `效果引用了未声明标记：${f}`, scene.id, choice.id);
-        }
-      }
-      for (const f of effect.clearFlags) {
-        if (!knownFlags.has(f)) {
-          push(issues, 'error', 'UNKNOWN_FLAG', `效果引用了未声明标记：${f}`, scene.id, choice.id);
-        }
-        if (set.has(f)) {
-          push(
-            issues,
-            'error',
-            'FLAG_CONFLICT',
-            `标记「${f}」被同次选择同时置真与置假，必须二选一`,
-            scene.id,
-            choice.id,
-          );
-        }
-      }
-
-      const merged = new Map<string, number>();
-      const hasGain = new Set<string>();
-      const hasLoss = new Set<string>();
-      for (const op of effect.itemOps) {
-        if (!knownItems.has(op.item)) {
-          push(issues, 'error', 'UNKNOWN_ITEM', `效果引用了未声明物品：${op.item}`, scene.id, choice.id);
-          continue;
-        }
-        if (!Number.isInteger(op.delta)) {
-          push(issues, 'error', 'BAD_DELTA', `物品「${op.item}」变化量必须是整数`, scene.id, choice.id);
-        }
-        if (op.delta > 0) hasGain.add(op.item);
-        if (op.delta < 0) hasLoss.add(op.item);
-        merged.set(op.item, (merged.get(op.item) ?? 0) + op.delta);
-        const def = project.items.find((i) => i.id === op.item);
-        if (def && Number.isInteger(op.delta) && Math.abs(op.delta) > def.max) {
-          push(
-            issues,
-            'error',
-            'BAD_DELTA',
-            `单次变化 ${op.delta} 超过物品「${def.name}」上限 ${def.max}，该选择永远无法执行`,
-            scene.id,
-            choice.id,
-          );
-        }
-      }
-      for (const itemId of merged.keys()) {
-        if (hasGain.has(itemId) && hasLoss.has(itemId)) {
-          const def = project.items.find((i) => i.id === itemId);
-          push(
-            issues,
-            'warning',
-            'MIXED_ITEM_OPS',
-            `选择「${choice.text || choice.id}」同时得失物品「${def?.name ?? itemId}」，运行时按净值 ${merged.get(itemId)} 合计`,
-            scene.id,
-            choice.id,
-          );
-        }
-      }
+      validateEffect(choice.effects, project, knownItems, knownFlags, issues, scene.id, choice.id, `选择「${choice.text || choice.id}」`);
 
       // 条件引用汇总（双重保险，结构错误也能拦）
       const refs = collectRefs(choice.condition);
@@ -267,6 +359,12 @@ export function validateProjectShape(raw: unknown): string[] {
       return;
     }
     if (!Array.isArray(scene.choices)) errors.push(`场景 ${scene.id} 缺少 choices 数组`);
+    if (scene.timing !== undefined && scene.timing !== null) {
+      const timing = scene.timing as Record<string, unknown>;
+      if (typeof timing !== 'object' || typeof timing.duration !== 'number' || !Array.isArray(timing.events)) {
+        errors.push(`场景 ${scene.id} 的 timing 结构非法（需要 duration 数字与 events 数组）`);
+      }
+    }
   });
   if (p.initialInventory !== undefined && (typeof p.initialInventory !== 'object' || p.initialInventory === null)) {
     errors.push('initialInventory 必须是对象');
